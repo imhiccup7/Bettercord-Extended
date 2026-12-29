@@ -1,0 +1,182 @@
+name: Sync Upstream Bettercord & Publish
+
+on:
+  schedule:
+    # Check daily at 04:17 UTC for new Kevz-ozz/Bettercord-Patches releases.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Optional upstream tag (defaults to latest release)"
+        required: false
+        type: string
+      force:
+        description: "Rebuild & publish even if this upstream tag+overlay version already exists"
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "overlay/**"
+      - ".github/workflows/sync-upstream.yml"
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: Kevz-ozz/Bettercord-Patches
+      OVERLAY_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout overlay repo
+        uses: actions/checkout@v4
+        with:
+          path: overlay-repo
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps
+        run: pip install --quiet zstandard pillow cryptography
+
+      - name: Resolve target upstream tag & version
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.upstream_tag }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+          fi
+          UP_VER="${TAG#v}"
+          REV="$(tr -d '[:space:]' < overlay-repo/overlay/version.txt)"
+          NEW_VER="${UP_VER}-ext.${REV}"
+          NEW_TAG="v${NEW_VER}"
+          echo "upstream_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "new_ver=${NEW_VER}" >> "$GITHUB_OUTPUT"
+          echo "new_tag=${NEW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset=patches-${NEW_VER}.mpp" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$NEW_TAG" --repo "$OVERLAY_REPO" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${NEW_TAG} already exists; nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout clean upstream release tag
+        if: steps.meta.outputs.skip != 'true'
+        run: |
+          git clone --depth 1 --branch "${{ steps.meta.outputs.upstream_tag }}" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream-bc
+
+      - name: Apply custom overlay
+        id: apply
+        if: steps.meta.outputs.skip != 'true'
+        run: |
+          python3 overlay-repo/overlay/custom_apply.py upstream-bc --repo "$OVERLAY_REPO" 2>&1 | tee apply.log
+
+      - name: Build & verify Bettercord bundle
+        id: build
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          BETTERCORD_RELEASE: "1"
+        run: |
+          set -o pipefail
+          cd upstream-bc
+          python3 scripts/build.py 2>&1 | tee ../build.log
+          python3 scripts/build.py --check-metadata 2>&1 | tee -a ../build.log
+          python3 scripts/sync_release_meta.py --check 2>&1 | tee -a ../build.log
+          python3 scripts/release_notes.py --check 2>&1 | tee -a ../build.log
+          python3 scripts/release_notes.py "${{ steps.meta.outputs.new_ver }}" > ../release-notes.md
+
+      - name: Publish release & update patches-bundle.json on main
+        if: steps.meta.outputs.skip != 'true' && success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NEW_TAG="${{ steps.meta.outputs.new_tag }}"
+          ASSET="${{ steps.meta.outputs.asset }}"
+          gh release create "$NEW_TAG" \
+            "upstream-bc/patches/build/libs/${ASSET}" \
+            "upstream-bc/patches/build/libs/SHA256SUMS" \
+            --repo "$OVERLAY_REPO" \
+            --title "$NEW_TAG" \
+            --notes-file release-notes.md
+
+          cp upstream-bc/patches-bundle.json overlay-repo/patches-bundle.json
+          cp upstream-bc/CHANGELOG.md overlay-repo/CHANGELOG.md
+          cp upstream-bc/PATCHES.md overlay-repo/PATCHES.md
+          cp upstream-bc/patches-list.json overlay-repo/patches-list.json
+
+          cd overlay-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add patches-bundle.json CHANGELOG.md PATCHES.md patches-list.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): publish ${NEW_TAG} (upstream ${{ steps.meta.outputs.upstream_tag }})"
+            git push origin HEAD:main
+          fi
+
+      - name: Open issue on sync failure (keeps last working release live)
+        if: steps.meta.outputs.skip != 'true' && failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UP_TAG: ${{ steps.meta.outputs.upstream_tag }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, pathlib
+          up_repo = os.environ["UPSTREAM_REPO"]
+          up_tag = os.environ["UP_TAG"]
+          ov_repo = os.environ["OVERLAY_REPO"]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{ov_repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          title = f"Upstream sync failed for {up_tag}"
+          lines = []
+          for p in ("apply.log", "build.log"):
+              fp = pathlib.Path(p)
+              if fp.is_file():
+                  lines.extend(fp.read_text(encoding="utf-8", errors="replace").splitlines())
+          tail = "\n".join(lines[-60:]) if lines else "No log captured."
+          body = (
+              f"Automated overlay sync against `{up_repo}@{up_tag}` failed. "
+              "The last working release and `patches-bundle.json` on `main` were left untouched.\n\n"
+              f"Workflow run: {run_url}\n\n"
+              f"```text\n{tail}\n```"
+          )
+          res = subprocess.run(
+              ["gh", "issue", "list", "--repo", ov_repo, "--state", "open",
+               "--search", f'in:title "{title}"', "--json", "number", "--jq", ".[0].number // empty"],
+              capture_output=True, text=True, check=True,
+          )
+          existing = res.stdout.strip()
+          if existing:
+              print(f"Open issue #{existing} already tracks {up_tag}.")
+          else:
+              subprocess.run(
+                  ["gh", "issue", "create", "--repo", ov_repo, "--title", title, "--body", body],
+                  check=True,
+              )
+          PY

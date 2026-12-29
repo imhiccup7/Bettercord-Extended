@@ -1,0 +1,8 @@
+work/
+__pycache__/
+*.pyc
+*.log
+*.mpp
+SHA256SUMS
+release-notes.md
+.DS_Store
