@@ -814,6 +814,12 @@ def patch_build_py(bc: Path, repo_slug: str) -> None:
         "build.py pack power/rnnoise mpe",
     )
 
+    s = replace_once(
+        s,
+        '    generate_patches_markdown()',
+        '    generate_patches_markdown()\n    sync_readme_counts()',
+        "build.py call sync_readme_counts",
+    )
     # Guard against accidentally omitting any of our 4 custom features from runtime injection / patches-list.json.
     s = replace_once(
         s,
@@ -822,6 +828,26 @@ def patch_build_py(bc: Path, repo_slug: str) -> None:
         "build.py call check_custom_overlay_features",
     )
     guard_fn = '''
+def sync_readme_counts():
+    """Keep README.md patch and safe-tier counts in sync with the generated patches-list.json."""
+    import re
+    readme_file = ROOT / "README.md"
+    plist_file = ROOT / "patches-list.json"
+    if not readme_file.is_file() or not plist_file.is_file():
+        return
+    patches = json.loads(plist_file.read_text(encoding="utf-8")).get("patches", [])
+    total = len(patches)
+    safe = sum(1 for p in patches if not str(p.get("description", "") or "").startswith(("Account risk:", "Client-only:")))
+    text = readme_file.read_text(encoding="utf-8")
+    text = re.sub(r"\\*\\*\\d+ offline-first patches", f"**{total} offline-first patches", text)
+    text = re.sub(r"Morphe%20Patches-\\d+-", f"Morphe%20Patches-{total}-", text)
+    text = re.sub(r"Browse All \\d+ Patches", f"Browse All {total} Patches", text)
+    text = re.sub(r"All remaining \\d+ patches", f"All remaining {safe} patches", text)
+    text = re.sub(r"with Morphe CLI \\(all \\d+ patches\\)", f"with Morphe CLI (all {total} patches)", text)
+    text = re.sub(r"table of all \\d+ patches", f"table of all {total} patches", text)
+    readme_file.write_text(text, encoding="utf-8")
+
+
 def check_custom_overlay_features():
     """Fail if any custom overlay patch or runtime feature key was dropped."""
     plist = json.loads((ROOT / "patches-list.json").read_text(encoding="utf-8"))
