@@ -1,0 +1,9 @@
+{
+  "created_at": "2026-12-29T22:43:53",
+  "description": "### \ud83d\ude80 Updated App Support\n\n* **Discord - 359.24 with Custom Overlay:** Built cleanly on upstream Bettercord `v0.0.14` for Discord `359.24`\n\n### \u2728 New Features\n\n* **Discord - RNNoise Neural Noise Suppression:** Added offline 4-ABI RNNoise mic suppression replacing the Krisp noise suppression picker with RNNoise, Standard, and None\n* **Discord - Keep Calls Alive & Low Power:** Added renewed partial wake lock, toggleable Wi-Fi lock, mid-sleep video pause, recent exit diagnostics, Motorola BatteryCare warning, and 3-minute idle disconnect guard\n* **Discord - Online Duration:** Added local presence tracking for friends across Online, Idle, Do Not Disturb, and Offline / Invisible with profile card and live status list\n\n### \ud83d\udd27 Improvements\n\n* **Discord - Bluetooth Output Status & Mic Selector:** Upgraded Keep Bluetooth audio clear in calls with accurate Bluetooth output icon/checkmark reporting and Change Audio Input mic picker\n\n### \u26a1 Performance Improvements\n\n* **Discord - Background Logging Throttling:** Throttled noisy RTC stats actions independently and slowed background debug log flushes to 60 seconds\n",
+  "download_url": "https://github.com/imhiccup7/Bettercord-Extended/releases/download/v0.0.14-ext.1/patches-0.0.14-ext.1.mpp",
+  "page_url": "https://github.com/imhiccup7/Bettercord-Extended/releases/tag/v0.0.14-ext.1",
+  "public_key": "",
+  "signature_download_url": "",
+  "version": "0.0.14-ext.1"
+}
