@@ -903,22 +903,22 @@ def check_custom_overlay_features():
         '''    metadata = {
         "created_at": created_at,
         "description": release_summary(),
-        "download_url": f"https://github.com/{repo_slug}/releases/download/{{RELEASE_TAG}}/{{ASSET_NAME}}",
-        "page_url": f"https://github.com/{repo_slug}/releases/tag/{{RELEASE_TAG}}",
+        "download_url": f"https://github.com/{repo_slug}/releases/download/{RELEASE_TAG}/{ASSET_NAME}",
+        "page_url": f"https://github.com/{repo_slug}/releases/tag/{RELEASE_TAG}",
         "public_key": pub_key,
         "signature_download_url": "",
         "version": VERSION,
-    }''',
+    }'''.replace("{repo_slug}", repo_slug),
         '''    metadata = {
         "created_at": created_at,
         "description": release_summary(),
-        "download_url": f"https://github.com/{repo_slug}/releases/download/{{RELEASE_TAG}}/{{ASSET_NAME}}",
-        "page_url": f"https://github.com/{repo_slug}/releases/tag/{{RELEASE_TAG}}",
+        "download_url": f"https://github.com/{repo_slug}/releases/download/{RELEASE_TAG}/{ASSET_NAME}",
+        "page_url": f"https://github.com/{repo_slug}/releases/tag/{RELEASE_TAG}",
         "signature_download_url": "",
         "version": VERSION,
     }
     if pub_key:
-        metadata["public_key"] = pub_key''',
+        metadata["public_key"] = pub_key'''.replace("{repo_slug}", repo_slug),
         "build.py omit empty public_key",
     )
 
