@@ -897,6 +897,31 @@ def check_custom_overlay_features():
         "build.py release_metadata page_url",
     )
 
+    # Omit public_key when unsigned (matches Venus-Patches): Morphe Manager treats "public_key": "" as a key mismatch.
+    s = replace_once(
+        s,
+        '''    metadata = {
+        "created_at": created_at,
+        "description": release_summary(),
+        "download_url": f"https://github.com/{repo_slug}/releases/download/{{RELEASE_TAG}}/{{ASSET_NAME}}",
+        "page_url": f"https://github.com/{repo_slug}/releases/tag/{{RELEASE_TAG}}",
+        "public_key": pub_key,
+        "signature_download_url": "",
+        "version": VERSION,
+    }''',
+        '''    metadata = {
+        "created_at": created_at,
+        "description": release_summary(),
+        "download_url": f"https://github.com/{repo_slug}/releases/download/{{RELEASE_TAG}}/{{ASSET_NAME}}",
+        "page_url": f"https://github.com/{repo_slug}/releases/tag/{{RELEASE_TAG}}",
+        "signature_download_url": "",
+        "version": VERSION,
+    }
+    if pub_key:
+        metadata["public_key"] = pub_key''',
+        "build.py omit empty public_key",
+    )
+
     # Allow unsigned local/overlay builds unless BETTERCORD_REQUIRE_SIGNATURE=1; remove upstream morphe-signing.pub mismatch.
     pub_file = bc / "morphe-signing.pub"
     if pub_file.is_file():
