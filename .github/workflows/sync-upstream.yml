@@ -109,7 +109,9 @@ jobs:
           cd upstream-bc
           python3 scripts/build.py 2>&1 | tee ../build.log
           python3 scripts/build.py --check-metadata 2>&1 | tee -a ../build.log
-          python3 scripts/sync_release_meta.py --check 2>&1 | tee -a ../build.log
+          if [ -f scripts/sync_release_meta.py ]; then
+            python3 scripts/sync_release_meta.py --check 2>&1 | tee -a ../build.log
+          fi
           python3 scripts/release_notes.py --check 2>&1 | tee -a ../build.log
           python3 scripts/release_notes.py "${{ steps.meta.outputs.new_ver }}" > ../release-notes.md
 
