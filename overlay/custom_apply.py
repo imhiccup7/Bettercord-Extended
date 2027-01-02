@@ -70,6 +70,9 @@ def resolve_modules(bc: Path, discord_version: str) -> dict[str, int]:
         "MEDIA_ENGINE": ("stores/MediaEngineStore.tsx", True),
         "RELATIONSHIP_STORE": ("stores/RelationshipStore.tsx", True),
         "VOICE_STATE": ("stores/VoiceStateStore.tsx", True),
+        "RTC_CONNECTION_STORE": ("stores/RTCConnectionStore.tsx", True),
+        "AUTH_STORE": ("stores/AuthenticationStore.tsx", True),
+        "FOREGROUND_SERVICE_MANAGER": ("modules/foreground_service/mobile/ForegroundServiceManager.android.tsx", True),
         "AUDIO_ACTIONS": ("actions/AudioActionCreators.tsx", True),
         "PRESENCE_STORE": ("stores/PresenceStore.tsx", True),
         "TEXT": ("design/components/Text/native/Text.tsx", True),
@@ -719,9 +722,60 @@ def patch_js(bc: Path, mods: dict[str, int]) -> None:
     core = core.replace(dlog_old, dlog_new)
     core_path.write_text(core, encoding="utf-8")
 
-    # 9. Insert custom_features.js into 40_features_a.js right before KeepScreenAwakeSettings end / next feature
+    # 9. Fix screenshareLaunchAndroid leak on disconnect/device switch, then inject custom_features.js
     feat_path = bc / "patches/src/main/js/40_features_a.js"
     feat = feat_path.read_text(encoding="utf-8")
+    feat = replace_once(
+        feat,
+        '''                        if (evt.type === "STREAM_DELETE") {
+                            later(() => screenshareClearBoot(fg), 300);
+                            return;
+                        }''',
+        f'''                        if (evt.type === "STREAM_DELETE" || evt.type === "LOGOUT") {{
+                            later(() => screenshareClearBoot(fg), 300);
+                            return;
+                        }}
+                        if (evt.type === "RTC_CONNECTION_STATE" && evt.state === "DISCONNECTED") {{
+                            later(() => {{
+                                try {{
+                                    const rtc = inspectedExport({mods["RTC_CONNECTION_STORE"]}, "default");
+                                    if (!rtc || typeof rtc.getChannelId !== "function" || rtc.getChannelId() == null) screenshareClearBoot(fg);
+                                }} catch (_) {{ screenshareClearBoot(fg); }}
+                            }}, 300);
+                            return;
+                        }}
+                        if (evt.type === "VOICE_CHANNEL_SELECT" && !evt.channelId) {{
+                            later(() => screenshareClearBoot(fg), 300);
+                            return;
+                        }}''',
+        "40_features_a screenshare disconnect handler",
+    )
+    feat = replace_once(
+        feat,
+        '''                    disp.subscribe("STREAM_CREATE", onStreamEvent);
+                    disp.subscribe("STREAM_DELETE", onStreamEvent);
+                    disp.subscribe("VOICE_STATE_UPDATES", onStreamEvent);
+                    screenshareState.unsub = () => {
+                        try { disp.unsubscribe("STREAM_CREATE", onStreamEvent); } catch (_) { void _; }
+                        try { disp.unsubscribe("STREAM_DELETE", onStreamEvent); } catch (_) { void _; }
+                        try { disp.unsubscribe("VOICE_STATE_UPDATES", onStreamEvent); } catch (_) { void _; }
+                    };''',
+        '''                    disp.subscribe("STREAM_CREATE", onStreamEvent);
+                    disp.subscribe("STREAM_DELETE", onStreamEvent);
+                    disp.subscribe("VOICE_STATE_UPDATES", onStreamEvent);
+                    disp.subscribe("RTC_CONNECTION_STATE", onStreamEvent);
+                    disp.subscribe("VOICE_CHANNEL_SELECT", onStreamEvent);
+                    disp.subscribe("LOGOUT", onStreamEvent);
+                    screenshareState.unsub = () => {
+                        try { disp.unsubscribe("STREAM_CREATE", onStreamEvent); } catch (_) { void _; }
+                        try { disp.unsubscribe("STREAM_DELETE", onStreamEvent); } catch (_) { void _; }
+                        try { disp.unsubscribe("VOICE_STATE_UPDATES", onStreamEvent); } catch (_) { void _; }
+                        try { disp.unsubscribe("RTC_CONNECTION_STATE", onStreamEvent); } catch (_) { void _; }
+                        try { disp.unsubscribe("VOICE_CHANNEL_SELECT", onStreamEvent); } catch (_) { void _; }
+                        try { disp.unsubscribe("LOGOUT", onStreamEvent); } catch (_) { void _; }
+                    };''',
+        "40_features_a screenshare disconnect subscribe",
+    )
     custom_js = (OVERLAY_ROOT / "custom_features.js").read_text(encoding="utf-8")
     for k, mid in mods.items():
         custom_js = re.sub(rf"/\*__MOD_{k}__\*/\d+", str(mid), custom_js)
@@ -744,8 +798,15 @@ def patch_js(bc: Path, mods: dict[str, int]) -> None:
     cim = mods["CALL_IDLE_MANAGER"]
     uvp = mods["USER_SETTINGS_VOICE_PROCESSING"]
     nsk = mods["NOISE_SUPPRESSION_KRISP_SETTING"]
+    fsm = mods["FOREGROUND_SERVICE_MANAGER"]
     disp = mods["FLUX_DISPATCHER"]
 
+    init = replace_once(
+        init,
+        f'            case {fsm}: if ((features.quests || features.badges || features.userNotif || features.removedAlerts) && exports && exports.default) {{ bgKeepAlive.fg = exports.default; backgroundSync(); }} return exports;',
+        f'            case {fsm}: if (exports && exports.default) {{ exports = callNotifHookFgs(exports); bgKeepAlive.fg = exports.default; if (features.quests || features.badges || features.userNotif || features.removedAlerts) backgroundSync(); }} return exports;',
+        "70_activate_init ForegroundServiceManager hook",
+    )
     init = replace_once(
         init,
         f'''            case {vcb}:
@@ -779,6 +840,7 @@ def patch_js(bc: Path, mods: dict[str, int]) -> None:
         init,
         '                    initFlux(features.keepScreenAwake, keepScreenAwakeInit);',
         '                    initFlux(features.keepScreenAwake, keepScreenAwakeInit);\n'
+        '                    initFlux(true, callNotifInit);\n'
         '                    initFlux(features.callSleep, callSleepInit);\n'
         '                    initFlux(features.onlineTime, onlineTimeInit);',
         "70_activate_init initFlux",
@@ -967,6 +1029,8 @@ def patch_versions_and_docs(bc: Path, repo_slug: str, discord_version: str) -> s
         "* **Discord - RNNoise Neural Noise Suppression:** Added offline 4-ABI RNNoise mic suppression replacing the Krisp noise suppression picker with RNNoise, Standard, and None\n"
         "* **Discord - Keep Calls Alive & Low Power:** Added renewed partial wake lock, toggleable Wi-Fi lock, mid-sleep video pause, recent exit diagnostics, Motorola BatteryCare warning, and 3-minute idle disconnect guard\n"
         "* **Discord - Online Duration:** Added local presence tracking for friends across Online, Idle, Do Not Disturb, and Offline / Invisible with profile card and live status list\n\n"
+        "### 🐛 Bug Fixes\n\n"
+        "* **Discord - Stuck Call Notification Cleanup:** Fixed stale voice notification handler (9000), screenshare boot handler, and orphaned ongoing call notifications (8761) remaining after leaving a call or switching it to PC\n\n"
         "### 🔧 Improvements\n\n"
         "* **Discord - Bluetooth Output Status & Mic Selector:** Upgraded Keep Bluetooth audio clear in calls with accurate Bluetooth output icon/checkmark reporting and Change Audio Input mic picker\n\n"
         "### ⚡ Performance Improvements\n\n"

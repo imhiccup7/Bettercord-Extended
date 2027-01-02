@@ -285,6 +285,183 @@
         return exports;
     }
 
+    // Core call-notification cleanup guard: prevents Discord 359.24's CallStyle ongoing notification (8761)
+    // and screenshare boot handler from staying stuck ticking after leaving a call or switching it to PC.
+    const CALL_NOTIF_HANDLER_ID = 9000;
+    const callNotifState = {
+        initialized:false,
+        sawCall:false,
+        voiceHandlerActive:false,
+        otherHandlers:new Set(),
+        timer1:null,
+        timer2:null,
+        appWatch:false
+    };
+    function callNotifInCall() {
+        try {
+            const rtc = inspectedExport(/*__MOD_RTC_CONNECTION_STORE__*/5449, "default");
+            if (rtc) {
+                if (typeof rtc.getChannelId === "function" && rtc.getChannelId() != null) return true;
+                if (typeof rtc.isDisconnected === "function" && !rtc.isDisconnected()) return true;
+            }
+        } catch (_) {}
+        try {
+            const vs = inspectedExport(/*__MOD_VOICE_STATE__*/5445, "default");
+            if (vs && typeof vs.getCurrentClientVoiceChannelId === "function" && vs.getCurrentClientVoiceChannelId() != null) return true;
+        } catch (_) {}
+        return false;
+    }
+    function callNotifCancelCleanup() {
+        if (callNotifState.timer1 != null) {
+            try { if (typeof global.clearTimeout === "function") global.clearTimeout(callNotifState.timer1); } catch (_) {}
+            callNotifState.timer1 = null;
+        }
+        if (callNotifState.timer2 != null) {
+            try { if (typeof global.clearTimeout === "function") global.clearTimeout(callNotifState.timer2); } catch (_) {}
+            callNotifState.timer2 = null;
+        }
+    }
+    function callNotifClearStaleJs(reason) {
+        if (callNotifInCall()) return false;
+        const fg = bgKeepAlive.fg || inspectedExport(/*__MOD_FOREGROUND_SERVICE_MANAGER__*/11077, "default");
+        if (!fg) return true;
+        if (callNotifState.voiceHandlerActive && typeof fg.removeServiceHandler === "function") {
+            callNotifState.voiceHandlerActive = false;
+            dlog("I", "callNotif", "clearing stale voice handler " + CALL_NOTIF_HANDLER_ID + " (" + reason + ")");
+            try { fg.removeServiceHandler(CALL_NOTIF_HANDLER_ID); } catch (_) {}
+        }
+        if (!screenshareState.busy && typeof screenshareClearBoot === "function") {
+            try { screenshareClearBoot(fg); } catch (_) {}
+        }
+        return true;
+    }
+    function callNotifRunNativeFallback(reason) {
+        if (callNotifInCall()) return;
+        callNotifClearStaleJs(reason);
+        if (!callNotifState.sawCall) return;
+        if (callNotifState.otherHandlers.size > 0 || bgKeepAlive.active || screenshareState.busy) {
+            callNotifState.sawCall = false;
+            return;
+        }
+        const fg = bgKeepAlive.fg || inspectedExport(/*__MOD_FOREGROUND_SERVICE_MANAGER__*/11077, "default");
+        const finish = () => {
+            if (callNotifInCall()) return;
+            if (callNotifState.otherHandlers.size > 0 || bgKeepAlive.active || screenshareState.busy) return;
+            callNotifState.sawCall = false;
+            if (features.callSleep) {
+                dlog("I", "callNotif", "running native call-notification clear (" + reason + ")");
+                powerCall("clear-call-notif", "").catch(() => {});
+            }
+        };
+        if (fg && typeof fg.isForegroundServiceRunning === "function") {
+            try {
+                fg.isForegroundServiceRunning(running => {
+                    if (running) finish();
+                    else if (features.callSleep && !callNotifInCall() && callNotifState.otherHandlers.size === 0 && !bgKeepAlive.active && !screenshareState.busy) {
+                        // Also cancel an orphaned 8761 CallStyle shade notification even if ForegroundService already stopped.
+                        callNotifState.sawCall = false;
+                        dlog("I", "callNotif", "clearing orphaned call notification (" + reason + ")");
+                        powerCall("clear-call-notif", "").catch(() => {});
+                    } else {
+                        callNotifState.sawCall = false;
+                    }
+                });
+                return;
+            } catch (_) {}
+        }
+        finish();
+    }
+    function callNotifScheduleCleanup(reason) {
+        if (typeof global.setTimeout !== "function") return;
+        if (!callNotifState.sawCall && !callNotifState.voiceHandlerActive && reason === "app_active") return;
+        callNotifCancelCleanup();
+        callNotifState.timer1 = global.setTimeout(() => {
+            callNotifState.timer1 = null;
+            callNotifClearStaleJs(reason);
+        }, 400);
+        callNotifState.timer2 = global.setTimeout(() => {
+            callNotifState.timer2 = null;
+            callNotifRunNativeFallback(reason);
+        }, 3500);
+    }
+    function callNotifHookFgs(exports) {
+        const origDef = exports && exports.default;
+        let def = origDef;
+        if (!def || def.__bcNotifHooked) return exports;
+        if (typeof def.updateServiceHandler === "function") {
+            def = hookExport(def, "updateServiceHandler", (orig, self, args) => {
+                const hid = args[0], notif = args[1];
+                if (notif == null) {
+                    if (hid === CALL_NOTIF_HANDLER_ID) callNotifState.voiceHandlerActive = false;
+                    else callNotifState.otherHandlers.delete(hid);
+                } else if (hid === CALL_NOTIF_HANDLER_ID) {
+                    callNotifState.voiceHandlerActive = true;
+                    callNotifState.sawCall = true;
+                } else if (hid !== SCREENSHARE_BOOT_KEY) {
+                    callNotifState.otherHandlers.add(hid);
+                }
+                return orig.apply(self, args);
+            });
+        }
+        if (typeof def.removeServiceHandler === "function") {
+            def = hookExport(def, "removeServiceHandler", (orig, self, args) => {
+                const hid = args[0];
+                if (hid === CALL_NOTIF_HANDLER_ID) callNotifState.voiceHandlerActive = false;
+                else callNotifState.otherHandlers.delete(hid);
+                return orig.apply(self, args);
+            });
+        }
+        if (typeof def.addServiceHandler === "function") {
+            def = hookExport(def, "addServiceHandler", (orig, self, args) => {
+                const res = orig.apply(self, args);
+                if (res && typeof res.then === "function") {
+                    res.then(hid => { if (hid != null && hid !== CALL_NOTIF_HANDLER_ID && hid !== SCREENSHARE_BOOT_KEY) callNotifState.otherHandlers.add(hid); }, () => {});
+                }
+                return res;
+            });
+        }
+        try { def.__bcNotifHooked = true; } catch (_) {}
+        return def === origDef ? exports : replaceValue(exports, "default", def);
+    }
+    function callNotifInit(disp) {
+        if (callNotifState.initialized || !disp || typeof disp.subscribe !== "function") return;
+        callNotifState.initialized = true;
+        try { disp.subscribe("RTC_CONNECTION_STATE", ev => {
+            if (!ev || ev.state === "DISCONNECTED") callNotifScheduleCleanup("rtc");
+            else { callNotifState.sawCall = true; callNotifCancelCleanup(); }
+        }); } catch (_) {}
+        try { disp.subscribe("VOICE_CHANNEL_SELECT", ev => {
+            if (!ev || !ev.channelId) callNotifScheduleCleanup("select");
+            else { callNotifState.sawCall = true; callNotifCancelCleanup(); }
+        }); } catch (_) {}
+        try { disp.subscribe("VOICE_STATE_UPDATES", ev => {
+            try {
+                const list = ev && Array.isArray(ev.voiceStates) ? ev.voiceStates : null;
+                if (!list || !list.length) return;
+                const me = currentId();
+                if (!me) return;
+                const mine = list.find(v => v && String(v.userId) === String(me));
+                if (!mine) return;
+                const auth = inspectedExport(/*__MOD_AUTH_STORE__*/502, "default");
+                const mySession = auth && typeof auth.getSessionId === "function" ? auth.getSessionId() : null;
+                if (!mine.channelId || (mySession && mine.sessionId && mine.sessionId !== mySession)) {
+                    callNotifScheduleCleanup(mine.channelId ? "switched_device" : "voice_left");
+                }
+            } catch (_) {}
+        }); } catch (_) {}
+        try { disp.subscribe("CALL_DELETE", () => callNotifScheduleCleanup("call_delete")); } catch (_) {}
+        try { disp.subscribe("CONNECTION_OPEN", () => callNotifScheduleCleanup("conn_open")); } catch (_) {}
+        try { disp.subscribe("LOGOUT", () => callNotifScheduleCleanup("logout")); } catch (_) {}
+        try {
+            if (!callNotifState.appWatch && RN && RN.AppState && typeof RN.AppState.addEventListener === "function") {
+                callNotifState.appWatch = true;
+                RN.AppState.addEventListener("change", next => {
+                    if (next === "active" && !callNotifInCall()) callNotifScheduleCleanup("app_active");
+                });
+            }
+        } catch (_) {}
+    }
+
     // Keep Bluetooth audio clear & microphone input selector (noHandsfree / micInput): native Handsfree (extensions/audio)
     // fixes reported Bluetooth output status and switches AudioRecord's preferred input via FileModule.readFile.
     const AUDIO_PREFIX = "bettercord-audio-v1:";

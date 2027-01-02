@@ -2,6 +2,8 @@ package app.bettercord.power
 
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
+import android.app.NotificationManager
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -48,6 +50,9 @@ object CallPower {
     private const val LEASE_MS = 60L * 60L * 1000L
     private const val RENEW_MS = 45L * 60L * 1000L
     private const val MAX_EVENTS = 40
+    private const val CALL_NOTIF_ID = 8761
+    private const val EXTRA_NOTIF_TAG = "FOREGROUND_NOTIFICATION_TAG"
+    private const val MIN_SERVICE_LIFETIME_MS = 3000L
 
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -60,7 +65,13 @@ object CallPower {
     @Volatile
     private var serviceContext: WeakReference<Context>? = null
     @Volatile
+    private var serviceRef: WeakReference<Service>? = null
+    @Volatile
     private var serviceActive = false
+    @Volatile
+    private var lastAcquireMs = 0L
+    @Volatile
+    private var acquireSeq = 0L
     @Volatile
     private var cachedOn = false
     @Volatile
@@ -110,11 +121,15 @@ object CallPower {
     /** Called at the start of the foreground service wakelock acquire helper. Returns true when Bettercord owns the call locks. */
     @JvmStatic
     fun onAcquire(context: Context?): Boolean {
+        val svc = if (context is Service) context else null
         val ctx = context?.applicationContext ?: appContext ?: return false
         appContext = ctx
         synchronized(lock) {
             serviceActive = true
             serviceContext = WeakReference(ctx)
+            if (svc != null) serviceRef = WeakReference(svc)
+            lastAcquireMs = SystemClock.uptimeMillis()
+            acquireSeq++
             true
         }
         if (!refreshEnabled()) {
@@ -131,6 +146,7 @@ object CallPower {
         synchronized(lock) {
             serviceActive = false
             serviceContext = null
+            serviceRef = null
             true
         }
         recordEvent("service-release")
@@ -150,6 +166,8 @@ object CallPower {
             val ctx = appContext
             if ("status" == action) {
                 promise.resolve(statusJson(ctx).toString())
+            } else if ("clear-call-notif" == action) {
+                promise.resolve(clearCallNotification(ctx).toString())
             } else if ("sync" == action) {
                 val wantOn = "on" == argument || "on:1" == argument || "on:0" == argument
                 val wantWifi = if ("on:0" == argument) false else if ("on:1" == argument || "on" == argument) true else cachedWifi
@@ -191,6 +209,62 @@ object CallPower {
             try { promise.reject("power_error", t.message ?: "CallPower error") } catch (_: Throwable) { }
             true
         }
+    }
+
+    /** Stops a wedged ForegroundService and cancels Discord's 8761 call notification if no new call started. */
+    private fun clearCallNotification(ctx: Context?): JSONObject {
+        val snap = synchronized(lock) {
+            longArrayOf(acquireSeq, lastAcquireMs, if (serviceRef?.get() != null) 1L else 0L)
+        }
+        val snapSeq = snap[0]
+        val snapAcquireMs = snap[1]
+        val hadSvc = snap[2] != 0L
+        val elapsed = SystemClock.uptimeMillis() - snapAcquireMs
+        if (hadSvc && elapsed < MIN_SERVICE_LIFETIME_MS) {
+            recordEvent("clear-notif-skip-recent")
+            return JSONObject().put("ok", false).put("skipped", "recent")
+        }
+        mainHandler.post(object : Runnable {
+            override fun run() {
+                executeClearCallNotification(ctx, snapSeq)
+            }
+        })
+        return JSONObject().put("ok", true).put("hadService", hadSvc)
+    }
+
+    private fun executeClearCallNotification(ctx: Context?, snapSeq: Long) {
+        var stillSame = false
+        var curSvc: Service? = null
+        synchronized(lock) {
+            stillSame = acquireSeq == snapSeq
+            if (stillSame) curSvc = serviceRef?.get()
+            true
+        }
+        if (!stillSame) {
+            recordEvent("clear-notif-skip-newcall")
+            return
+        }
+        val svc = curSvc
+        if (svc != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= 24) svc.stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                else @Suppress("DEPRECATION") svc.stopForeground(true)
+            } catch (_: Throwable) { }
+            try { svc.stopSelf() } catch (_: Throwable) { }
+        }
+        try {
+            val nm = ctx?.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (nm != null) {
+                nm.cancel(null, CALL_NOTIF_ID)
+                var i = 0
+                while (i < 6) {
+                    nm.cancel(EXTRA_NOTIF_TAG, i)
+                    i++
+                }
+            }
+        } catch (_: Throwable) { }
+        if (svc != null) releaseLocksOnly()
+        recordEvent("clear-notif svc=" + (svc != null))
     }
 
     private fun statusJson(ctx: Context?): JSONObject {
