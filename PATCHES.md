@@ -1,4 +1,4 @@
-# Bettercord Patches (`v0.0.14-ext.1`)
+# Bettercord Patches (`v0.0.14-ext.2`)
 
 Total patches: **221** — target app: `com.discord` (Discord Android `359.24 - Stable`).
 

@@ -1,4 +1,4 @@
-## 0.0.14-ext.1 (2026-12-29)
+## 0.0.14-ext.2 (2027-01-02)
 
 ### 🚀 Updated App Support
 
@@ -9,6 +9,10 @@
 * **Discord - RNNoise Neural Noise Suppression:** Added offline 4-ABI RNNoise mic suppression replacing the Krisp noise suppression picker with RNNoise, Standard, and None
 * **Discord - Keep Calls Alive & Low Power:** Added renewed partial wake lock, toggleable Wi-Fi lock, mid-sleep video pause, recent exit diagnostics, Motorola BatteryCare warning, and 3-minute idle disconnect guard
 * **Discord - Online Duration:** Added local presence tracking for friends across Online, Idle, Do Not Disturb, and Offline / Invisible with profile card and live status list
+
+### 🐛 Bug Fixes
+
+* **Discord - Stuck Call Notification Cleanup:** Fixed stale voice notification handler (9000), screenshare boot handler, and orphaned ongoing call notifications (8761) remaining after leaving a call or switching it to PC
 
 ### 🔧 Improvements
 
